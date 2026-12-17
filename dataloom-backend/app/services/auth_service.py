@@ -46,24 +46,28 @@ def verify_password(password: str, password_hash: str) -> bool:
     return bcrypt.checkpw(password_bytes, password_hash.encode("utf-8"))
 
 
-def create_access_token(user_id: uuid.UUID) -> str:
+def create_access_token(user_id: uuid.UUID, token_version: int = 0) -> str:
     """Create a signed JWT for the given user, expiring after the configured period."""
     settings = get_settings()
     now = datetime.now(UTC)
     payload = {
         "sub": str(user_id),
+        "token_version": token_version,
         "iat": now,
         "exp": now + timedelta(hours=settings.jwt_expiry_hours),
     }
     return jwt.encode(payload, settings.jwt_secret, algorithm=settings.jwt_algorithm)
 
 
-def decode_access_token(token: str) -> uuid.UUID | None:
-    """Decode and validate a JWT, returning the user id, or None if invalid/expired."""
+def decode_access_token(token: str) -> tuple[uuid.UUID, int] | None:
+    """Decode a JWT and return its user id and token version, or None if invalid."""
     settings = get_settings()
     try:
         payload = jwt.decode(token, settings.jwt_secret, algorithms=[settings.jwt_algorithm])
-        return uuid.UUID(payload["sub"])
+        token_version = payload["token_version"]
+        if type(token_version) is not int or token_version < 0:
+            return None
+        return uuid.UUID(payload["sub"]), token_version
     except (jwt.PyJWTError, KeyError, ValueError):
         return None
 
@@ -76,6 +80,18 @@ def get_user_by_email(db: Session, email: str) -> models.User | None:
 def get_user_by_id(db: Session, user_id: uuid.UUID) -> models.User | None:
     """Fetch a user by primary key."""
     return db.query(models.User).filter(models.User.id == user_id).first()
+
+
+def revoke_user_tokens(db: Session, user_id: uuid.UUID, token_version: int | None = None) -> bool:
+    """Atomically advance a user's token version, optionally only for a current token."""
+    statement = update(models.User).where(models.User.id == user_id)
+    if token_version is not None:
+        statement = statement.where(models.User.token_version == token_version)
+    result = db.execute(
+        statement.values(token_version=models.User.token_version + 1).execution_options(synchronize_session=False)
+    )
+    db.commit()
+    return result.rowcount == 1
 
 
 def create_user(db: Session, email: str, password: str) -> models.User:
@@ -184,7 +200,16 @@ def reset_user_password(db: Session, reset_token: models.PasswordResetToken, new
         db.rollback()
         raise ValueError("User not found")
 
-    user.password_hash = hash_password(new_password)
+    new_password_hash = hash_password(new_password)
+    db.execute(
+        update(models.User)
+        .where(models.User.id == user.id)
+        .values(
+            password_hash=new_password_hash,
+            token_version=models.User.token_version + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
     db.commit()
     logger.info("Password reset successful for user: %s", user.id)
 
@@ -214,8 +239,16 @@ def change_user_password(
     if not verify_password(current_password, user.password_hash):
         raise ValueError("Current password is incorrect")
 
-    user.password_hash = hash_password(new_password)
-    db.add(user)
+    new_password_hash = hash_password(new_password)
+    db.execute(
+        update(models.User)
+        .where(models.User.id == user.id)
+        .values(
+            password_hash=new_password_hash,
+            token_version=models.User.token_version + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
     db.commit()
 
     logger.info("Password changed for user: %s", user.id)

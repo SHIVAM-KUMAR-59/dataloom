@@ -1,6 +1,6 @@
 """Authentication API endpoints: signup, signin, logout, and current user."""
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Response
+from fastapi import APIRouter, Body, Cookie, Depends, HTTPException, Response
 from sqlalchemy.exc import SQLAlchemyError
 from sqlmodel import Session
 
@@ -42,7 +42,7 @@ def signup(
     if auth_service.get_user_by_email(db, payload.email) is not None:
         raise HTTPException(status_code=409, detail="An account with this email already exists")
     user = auth_service.create_user(db, payload.email, payload.password)
-    _set_auth_cookie(response, auth_service.create_access_token(user.id))
+    _set_auth_cookie(response, auth_service.create_access_token(user.id, user.token_version))
     return user
 
 
@@ -57,14 +57,23 @@ def signin(
     user = auth_service.authenticate_user(db, payload.email, payload.password)
     if user is None:
         raise HTTPException(status_code=401, detail="Invalid email or password")
-    _set_auth_cookie(response, auth_service.create_access_token(user.id))
+    _set_auth_cookie(response, auth_service.create_access_token(user.id, user.token_version))
     return user
 
 
 @router.post("/logout")
-def logout(response: Response):
-    """Clear the auth cookie. The token stays valid until it expires (stateless)."""
+def logout(
+    response: Response,
+    access_token: str | None = Cookie(default=None),
+    db: Session = Depends(database.get_db),
+):
+    """Revoke the current user's tokens when possible and always clear the auth cookie."""
     settings = get_settings()
+    if access_token:
+        decoded_token = auth_service.decode_access_token(access_token)
+        if decoded_token is not None:
+            user_id, token_version = decoded_token
+            auth_service.revoke_user_tokens(db, user_id, token_version)
     response.delete_cookie(
         key=ACCESS_TOKEN_COOKIE,
         path="/",

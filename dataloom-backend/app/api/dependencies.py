@@ -76,12 +76,15 @@ def get_current_user(
     """
     if not access_token:
         raise HTTPException(status_code=401, detail="Not authenticated")
-    user_id = auth_service.decode_access_token(access_token)
-    if user_id is None:
+    decoded_token = auth_service.decode_access_token(access_token)
+    if decoded_token is None:
         raise HTTPException(status_code=401, detail="Invalid or expired token")
+    user_id, token_version = decoded_token
     user = auth_service.get_user_by_id(db, user_id)
     if user is None:
         raise HTTPException(status_code=401, detail="Not authenticated")
+    if user.token_version != token_version:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
     return user
 
 

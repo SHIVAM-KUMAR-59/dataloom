@@ -24,6 +24,10 @@ class User(SQLModel, table=True):
     )
     email: str = Field(sa_column=Column(sa.String(320), nullable=False, unique=True, index=True))
     password_hash: str = Field(sa_column=Column(sa.String(1024), nullable=False))
+    token_version: int = Field(
+        default=0,
+        sa_column=Column(sa.Integer, nullable=False, server_default="0"),
+    )
     created_at: datetime | None = Field(
         default=None,
         sa_column=Column(DateTime, server_default=func.now(), nullable=False),

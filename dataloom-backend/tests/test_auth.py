@@ -4,19 +4,33 @@ import hashlib
 import secrets
 import uuid
 from datetime import UTC, datetime, timedelta
+from http.cookies import SimpleCookie
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlparse
 
+import jwt
 import pytest
 
 from app import models
-from app.services.auth_service import create_user, verify_password
+from app.config import get_settings
+from app.services.auth_service import create_user, decode_access_token, verify_password
 from tests.conftest import TEST_USER_PASSWORD
 
 
 def _signup(client, email, password="Testpassword@123"):
     """Helper: post a signup request."""
     return client.post("/auth/signup", json={"email": email, "password": password})
+
+
+def _access_token(response):
+    cookie = SimpleCookie()
+    cookie.load(response.headers["set-cookie"])
+    return cookie["access_token"].value
+
+
+def _get_me_with_token(client, token):
+    return client.get("/auth/me", headers={"Cookie": f"access_token={token}"})
 
 
 def _upload(client, name="A's project"):
@@ -74,6 +88,19 @@ class TestSignin:
         resp = anon_client.post("/auth/signin", json={"email": "nobody@test.com", "password": "whatever1"})
         assert resp.status_code == 401
 
+    def test_signup_and_signin_tokens_contain_current_version(self, anon_client):
+        signup = _signup(anon_client, "token-version@test.com")
+        assert signup.status_code == 201
+        user_id = uuid.UUID(signup.json()["id"])
+        assert decode_access_token(_access_token(signup)) == (user_id, 0)
+
+        signin = anon_client.post(
+            "/auth/signin",
+            json={"email": "token-version@test.com", "password": "Testpassword@123"},
+        )
+        assert signin.status_code == 200
+        assert decode_access_token(_access_token(signin)) == (user_id, 0)
+
 
 class TestCurrentUser:
     def test_me_with_cookie_returns_user(self, client, test_user):
@@ -90,6 +117,22 @@ class TestCurrentUser:
     def test_me_with_garbage_cookie_returns_401(self, anon_client):
         resp = anon_client.get("/auth/me", headers={"Cookie": "access_token=not-a-real-token"})
         assert resp.status_code == 401
+
+    def test_token_missing_version_claim_is_rejected(self, anon_client, test_user):
+        now = datetime.now(UTC)
+        legacy_token = jwt.encode(
+            {
+                "sub": str(test_user.id),
+                "iat": now,
+                "exp": now + timedelta(hours=1),
+            },
+            get_settings().jwt_secret,
+            algorithm=get_settings().jwt_algorithm,
+        )
+
+        response = _get_me_with_token(anon_client, legacy_token)
+
+        assert response.status_code == 401
 
 
 class TestProfileManagement:
@@ -279,10 +322,104 @@ class TestProfileManagement:
 
 class TestLogout:
     def test_logout_clears_cookie(self, anon_client):
-        _signup(anon_client, "logout@test.com")
-        resp = anon_client.post("/auth/logout")
+        signup = _signup(anon_client, "logout@test.com")
+        token = _access_token(signup)
+        assert _get_me_with_token(anon_client, token).status_code == 200
+
+        resp = anon_client.post("/auth/logout", headers={"Cookie": f"access_token={token}"})
         assert resp.status_code == 200
         assert "access_token" in resp.headers.get("set-cookie", "")
+        assert _get_me_with_token(anon_client, token).status_code == 401
+
+        signin = anon_client.post(
+            "/auth/signin",
+            json={"email": "logout@test.com", "password": "Testpassword@123"},
+        )
+        new_token = _access_token(signin)
+        assert decode_access_token(new_token) == (uuid.UUID(signup.json()["id"]), 1)
+        assert _get_me_with_token(anon_client, new_token).status_code == 200
+
+    def test_logout_always_clears_missing_invalid_or_expired_cookie(self, anon_client, test_user):
+        expired_token = jwt.encode(
+            {
+                "sub": str(test_user.id),
+                "token_version": 0,
+                "iat": datetime.now(UTC) - timedelta(hours=2),
+                "exp": datetime.now(UTC) - timedelta(hours=1),
+            },
+            get_settings().jwt_secret,
+            algorithm=get_settings().jwt_algorithm,
+        )
+        for cookie_header in (None, "access_token=not-a-jwt", f"access_token={expired_token}"):
+            anon_client.cookies.clear()
+            headers = {"Cookie": cookie_header} if cookie_header else None
+            response = anon_client.post("/auth/logout", headers=headers)
+            assert response.status_code == 200
+            assert "access_token" in response.headers.get("set-cookie", "")
+            assert "Max-Age=0" in response.headers.get("set-cookie", "")
+
+
+class TestTokenRevocation:
+    def test_password_change_revokes_all_old_tokens_and_new_signin_works(self, anon_client):
+        signup = _signup(anon_client, "password-change-revoke@test.com")
+        first_token = _access_token(signup)
+        signin = anon_client.post(
+            "/auth/signin",
+            json={"email": "password-change-revoke@test.com", "password": "Testpassword@123"},
+        )
+        second_token = _access_token(signin)
+        assert _get_me_with_token(anon_client, first_token).status_code == 200
+        assert _get_me_with_token(anon_client, second_token).status_code == 200
+
+        changed = anon_client.patch(
+            "/auth/me/password",
+            headers={"Cookie": f"access_token={first_token}"},
+            json={"current_password": "Testpassword@123", "new_password": "Changedpass@123"},
+        )
+        assert changed.status_code == 200
+        assert _get_me_with_token(anon_client, first_token).status_code == 401
+        assert _get_me_with_token(anon_client, second_token).status_code == 401
+
+        new_signin = anon_client.post(
+            "/auth/signin",
+            json={"email": "password-change-revoke@test.com", "password": "Changedpass@123"},
+        )
+        new_token = _access_token(new_signin)
+        assert decode_access_token(new_token) == (uuid.UUID(signup.json()["id"]), 1)
+        assert _get_me_with_token(anon_client, new_token).status_code == 200
+
+    def test_password_reset_revokes_all_old_tokens_and_new_signin_works(self, anon_client, db):
+        signup = _signup(anon_client, "password-reset-revoke@test.com")
+        first_token = _access_token(signup)
+        signin = anon_client.post(
+            "/auth/signin",
+            json={"email": "password-reset-revoke@test.com", "password": "Testpassword@123"},
+        )
+        second_token = _access_token(signin)
+        user = db.query(models.User).filter(models.User.email == "password-reset-revoke@test.com").one()
+
+        with patch("app.services.auth_service.send_reset_email") as send_reset_email:
+            from app.services.auth_service import create_reset_token
+
+            create_reset_token(db, user, "https://frontend.test")
+        reset_url = send_reset_email.call_args.args[1]
+        reset_token = parse_qs(urlparse(reset_url).query)["token"][0]
+        response = anon_client.post(
+            "/auth/reset-password",
+            json={"token": reset_token, "new_password": "Resetpass@123"},
+        )
+
+        assert response.status_code == 200
+        assert _get_me_with_token(anon_client, first_token).status_code == 401
+        assert _get_me_with_token(anon_client, second_token).status_code == 401
+
+        new_signin = anon_client.post(
+            "/auth/signin",
+            json={"email": "password-reset-revoke@test.com", "password": "Resetpass@123"},
+        )
+        new_token = _access_token(new_signin)
+        assert decode_access_token(new_token) == (uuid.UUID(signup.json()["id"]), 1)
+        assert _get_me_with_token(anon_client, new_token).status_code == 200
 
 
 class TestProtectedRoutes:
